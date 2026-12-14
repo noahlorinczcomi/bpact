@@ -121,10 +121,12 @@ rtrap=function(n,a,x1,x2,b) {
 #' @param atrim the lower quantile of of observed values to consider, such as 0.05
 #' @param btrim the upper quantile of of observed values to consider, such as 0.95
 #' @param doplot TRUE if a plot should be generated, FALSE otherwise
+#' @param log_scale TRUE to fit the trapezoid to log10(taus); parameters are still returned on the original scale
 #' @keywords trapezoidal
 #' @export
 #' @examples numerical_trap_distribution(c(1,3,4,5,7))
-numerical_trap_distribution=function(taus,subn=length(taus),atrim=0,btrim=0.975,doplot=FALSE) {
+numerical_trap_distribution=function(taus,subn=length(taus),atrim=0,btrim=0.975,doplot=FALSE,log_scale=FALSE) {
+  if(log_scale) taus=log10(taus)
   ## numerical estimation of parameters of trapezoidal distribution
   # actually compare empirical density to theoretical density
   ecdf=function(x) {
@@ -144,11 +146,15 @@ numerical_trap_distribution=function(taus,subn=length(taus),atrim=0,btrim=0.975,
   b=unname(q[2])
   ed=ecdf(staus)
   # grid of possible (x1,x2) pairs
-  eg=expand.grid(seq(a,b,length.out=50),seq(a,b,length.out=50))
+  # candidates at quantiles of the samples (not evenly spaced), so the grid is dense where the
+  # samples are; an evenly spaced grid cannot resolve a narrow mode when the range is wide
+  grid=unique(unname(quantile(staus[staus>=a & staus<=b],prob=seq(0,1,length.out=50))))
+  eg=expand.grid(grid,grid)
   colnames(eg)=c('x1','x2')
   eg=eg[eg[,1]<eg[,2],]
   eg=eg[eg[,1]>a,]
   eg=eg[eg[,2]<b,]
+  if(nrow(eg)==0) stop('too few distinct tau samples to fit a trapezoid; the Markov chain may not be moving (try a longer chain_length or a smaller tau_step)',call.=FALSE)
   pen=c()
   for(i in 1:nrow(eg)) {
     x1=eg$x1[i]
@@ -182,7 +188,9 @@ numerical_trap_distribution=function(taus,subn=length(taus),atrim=0,btrim=0.975,
            lty=c(1,1),col=c('black','blue'),cex=3/4)
     par(mfrow=c(1,1))
   }
-  c(hard_a=min(taus),soft_a=a,x1=eg$x1[ix],x2=eg$x2[ix],soft_b=b,hard_b=max(taus))
+  out=c(hard_a=min(taus),soft_a=a,x1=eg$x1[ix],x2=eg$x2[ix],soft_b=b,hard_b=max(taus))
+  if(log_scale) out=10^out
+  out
 }
 
 #' This function uses the method of moments approximation to estimate the parameters of a trapezoidal distribution from observed values when the boundaries of the observable space are known
@@ -242,11 +250,12 @@ mom_beta_distribution=function(deltas,var_deltas=NULL) {
 #' @param chain_length length of the Markov chain to use
 #' @param burnin number of originally drawn samples to exclude from the observed posterior distribution
 #' @param madj TRUE if you want to divide likelihoods by the number of genes used, FALSE otherwise
-#' @param tau_a smallest parameter of the trapezoidal density function that is the prior for scaled heritability
-#' @param tau_x1 second-smallest parameter of the trapezoidal density function that is the prior for scaled heritability
-#' @param tau_x2 second-largest parameter of the trapezoidal density function that is the prior for scaled heritability
-#' @param tau_b largest parameter of the trapezoidal density function that is the prior for scaled heritability
+#' @param tau_a smallest parameter of the prior for scaled heritability (tau). The prior is trapezoidal on log10(tau); tau_a, tau_x1, tau_x2 and tau_b are given on the tau scale
+#' @param tau_x1 second-smallest parameter of the prior for scaled heritability (log10-trapezoidal; given on the tau scale)
+#' @param tau_x2 second-largest parameter of the prior for scaled heritability (log10-trapezoidal; given on the tau scale)
+#' @param tau_b largest parameter of the prior for scaled heritability (log10-trapezoidal; given on the tau scale)
 #' @param beta_shape2 second shape parameter of the prior distribution of the proportion of non-causal genes
+#' @param tau_step standard deviation of the random-walk proposal for tau on the log scale
 #' @param verbose. TRUE if results should be printed as links in the Markov chain are added, FALSE otherwise
 #' @keywords prior
 #' @export
@@ -254,7 +263,8 @@ mom_beta_distribution=function(deltas,var_deltas=NULL) {
 #' \dontrun{mh()}
 mh=function(gentres_chr_ldblock,lddf_chr_ldblock,nk,
             chain_length=100000,burnin=100,madj_likelihood=FALSE,
-            tau_a=2e-10,tau_x1=2e-9,tau_x2=2e-7,tau_b=2e-4,beta_shape2=1.0001,verbose.=TRUE) {
+            tau_a=2e-10,tau_x1=2e-9,tau_x2=2e-7,tau_b=2e-4,beta_shape2=1.0001,
+            tau_step=0.5,verbose.=TRUE) {
   # Metropolis-Hastings function with built-in priors for delta and tau
   ## chromosome-specific GenT data set subsetted to one randomly selected gene per LD block
   ## chromosome-specific LD score data set subsetted to one randomly selected gene per LD block
@@ -288,33 +298,48 @@ mh=function(gentres_chr_ldblock,lddf_chr_ldblock,nk,
   # hyperparameters
   tauchain=deltachain=accepted=c()
   # start chains with chosen values
-  tauchain[1]=4e-7
+  # prior for tau is trapezoidal on log10(tau)
+  ltau=log10(c(tau_a,tau_x1,tau_x2,tau_b))
+  logprior_tau=function(tau) dtrap(log10(tau),ltau[1],ltau[2],ltau[3],ltau[4],log=TRUE)
+  # start tau at 4e-7 if the prior allows it, otherwise at the geometric middle of the prior's plateau
+  tauchain[1]=if(is.finite(logprior_tau(4e-7))) 4e-7 else sqrt(tau_x1*tau_x2)
   deltachain[1]=0.99
+  # proposal parameter for delta depends on the current delta; cache it between links
+  alphahat_of=function(d) optim(100,myf,x=d,lower=3,upper=300,method='Brent')$par
+  alphahat0=alphahat_of(deltachain[1])
+  like0=lf(deltachain[1],tauchain[1],mu0,sigma0,nk,wldscores,wld2scores,adjm=madj_likelihood)
   # start algorithm
   for(iter in 2:chain_length) {
     if(verbose. & iter%%round(chain_length*0.1)==0) cat('  ',iter,'th link in chain\n',sep='')
     delta0=deltachain[iter-1]
     tau0=tauchain[iter-1]
-    # draw new delta, tau
-    alphahat=optim(100,myf,x=delta0,lower=3,upper=300,method='Brent')$par
-    delta1=rbeta(1,alphahat,beta_shape2)
-    tau1=rtrap(1,tau_a,tau_x1,tau_x2,tau_b)
-    # densities of delta and tau
+    # propose delta from Beta(alphahat(delta0), beta_shape2) (state-dependent, so needs a Hastings correction)
+    delta1=rbeta(1,alphahat0,beta_shape2)
+    alphahat1=alphahat_of(delta1)
+    # propose tau by a symmetric random walk on log(tau)
+    tau1=exp(log(tau0)+rnorm(1,0,tau_step))
+    # log prior densities of delta and tau
     d_delta0=dbeta(delta0,100,beta_shape2,log=TRUE)
     d_delta1=dbeta(delta1,100,beta_shape2,log=TRUE)
-    d_tau0=dtrap(tau0,tau_a,tau_x1,tau_x2,tau_b,log=TRUE)
-    d_tau1=dtrap(tau1,tau_a,tau_x1,tau_x2,tau_b,log=TRUE)
-    # likelihood (assumes independence between genes)
-    like0=lf(delta0,tau0,mu0,sigma0,nk,wldscores,wld2scores,adjm=madj_likelihood)
+    # (densities of log(tau): the random walk is symmetric on that scale, so no Jacobian term is needed)
+    d_tau0=logprior_tau(tau0)
+    d_tau1=logprior_tau(tau1)
+    # log proposal densities: q(delta0|delta1) and q(delta1|delta0)
+    q_delta0=dbeta(delta0,alphahat1,beta_shape2,log=TRUE)
+    q_delta1=dbeta(delta1,alphahat0,beta_shape2,log=TRUE)
+    # likelihood (assumes independence between genes); like0 is carried over from the last link
     like1=lf(delta1,tau1,mu0,sigma0,nk,wldscores,wld2scores,adjm=madj_likelihood)
-    # posterior likelihood ratio
-    gam=d_delta1+d_tau1+like1-d_delta0-like0-d_tau0
-    # acceptance probability
-    aprob=exp(gam)
-    if(aprob>runif(1)) {
+    # Metropolis-Hastings log acceptance ratio:
+    #   prior ratio + likelihood ratio + Hastings correction for delta
+    gam=(d_delta1+d_tau1+like1)-(d_delta0+d_tau0+like0)+
+        (q_delta0-q_delta1)
+    # reject proposals outside the prior's support or with undefined densities
+    if(is.finite(gam) && log(runif(1))<gam) {
       deltachain[iter]=delta1
       tauchain[iter]=tau1
       accepted[iter-1]=1
+      alphahat0=alphahat1
+      like0=like1
     } else {
       deltachain[iter]=delta0
       tauchain[iter]=tau0
@@ -325,7 +350,9 @@ mh=function(gentres_chr_ldblock,lddf_chr_ldblock,nk,
     deltachain=deltachain[-(1:burnin)]
     tauchain=tauchain[-c(1:burnin)]
   }
-  data.frame(delta=deltachain,tau=tauchain)
+  out=data.frame(delta=deltachain,tau=tauchain)
+  attr(out,'acceptance_rate')=mean(accepted)
+  out
 }
 
 #' This function defines the prior distributions of scaled heritability and the proportion of noncausal independent genes
@@ -390,7 +417,7 @@ compositemh=function(
   	) %>%
   	na.omit() %>%
   	mutate(pval=ifelse(pval<1e-300,1e-300,pval)) %>%
-  	mutate(gent_test_statistic=qgamma(pval,shape=shape,rate=rate))
+  	mutate(gent_test_statistic=qgamma(pval,shape=shape,rate=rate,lower.tail=FALSE))
   # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
   # gent.data: GenT summary statistics
   # ld.df: LD data frame for genes, these columns assumed:
@@ -434,7 +461,9 @@ compositemh=function(
                                   thr_r2=thr_r2,
                                   min_size=min_size,
                                   max_size=min(c(nrow(Rho),max_size)),
-                                  max_K=max_K,
+                                  # cap at number of genes: more blocks than genes is impossible,
+                                  # and snp_ldsplit allocates memory proportional to nrow(Rho)*max_K
+                                  max_K=min(max_K,nrow(Rho)),
                                   max_r2=max_r2)
     blocks=unlist(tail(blockres$all_last,1))
     if(is.null(blocks)) blocks=0:nrow(Rho) else blocks=c(0,blocks)
@@ -531,7 +560,7 @@ posterior_gene=function(
 		) %>%
 		na.omit() %>%
 		mutate(pval=ifelse(pval<1e-300,1e-300,pval)) %>%
-		mutate(gent_test_statistic=qgamma(pval,shape=shape,rate=rate))
+		mutate(gent_test_statistic=qgamma(pval,shape=shape,rate=rate,lower.tail=FALSE))
   # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
   # gent.data: GenT summary statistics, these columns assumed:
   # ld.df: LD data frame for genes, these columns assumed:
@@ -555,7 +584,7 @@ posterior_gene=function(
   TAUS=list()
   for(o in 1:length(chrs)) TAUS[[o]]=prior.estimation.list$fullres[[o]]$mh_taures
   names(TAUS)=chrs
-  mom_tau=lapply(TAUS,function(h) numerical_trap_distribution(c(h),subn=1e5,atrim=0,btrim=0.975,doplot=FALSE))
+  mom_tau=lapply(TAUS,function(h) numerical_trap_distribution(c(h),subn=1e5,atrim=0,btrim=0.975,doplot=FALSE,log_scale=TRUE))
   mom_tau=matrix(unlist(mom_tau),ncol=6,byrow=T)
   rownames(mom_tau)=chrs
   ## store
@@ -592,7 +621,7 @@ posterior_gene=function(
     return(prob)
   }
   ptau=function(tau,a=tau_a,x1=tau_x1,x2=tau_x2,b=tau_b) {
-    # trapezoidal pdf, vectorized version
+    # trapezoidal pdf, vectorized version (called with tau=log10(tau) and log10 parameters)
     y0=2/(b-a-x1+x2)
     res=rep(0,length(tau))
     res[tau>=a & tau<x1]=y0/(x1-a)*(tau[tau>=a & tau<x1]-a)
@@ -601,7 +630,8 @@ posterior_gene=function(
     return(res)
   }
   pdelta=function(delta,delta_alpha,delta_beta) dbeta(delta,delta_alpha,delta_beta)
-  f=function(delta,tau,
+  # integrand over delta and log10(tau): the prior on tau is trapezoidal on log10(tau)
+  f=function(delta,log10tau,
              m,gent_sigma2_h0,gent_test_statistic, # gene test statistics
              sumwldscore,sumwld2score, # LD statistics
              nk, # gwas N
@@ -610,12 +640,16 @@ posterior_gene=function(
     pz(m,gent_sigma2_h0,gent_test_statistic,
        sumwldscore,sumwld2score,
        nk,
-       delta,tau)*
-      ptau(tau,a,x1,x2,b)*
+       delta,10^log10tau)*
+      ptau(log10tau,a,x1,x2,b)*
       pdelta(delta,delta_alpha,delta_beta)
   } # priors of delta
   # loop over chromosomes
   chrs=sort(as.numeric(unique(gent.data$chr)))
+  missing_chrs=chrs[!(paste0('chr',chrs) %in% toadd$chr)]
+  if(length(missing_chrs)>0) stop(
+    'prior.estimation.list has no priors for chromosome(s) ',paste(missing_chrs,collapse=', '),
+    '. Re-run compositemh() on these chromosomes, or drop them from gent.data.',call.=FALSE)
   probdf=data.frame()
   for(cc in 1:length(chrs)) {
     if(verbose) cat('starting chromosome',chrs[cc],'\n')
@@ -633,18 +667,19 @@ posterior_gene=function(
       prob=pracma::quad2d(f,
                           xa=0, # lower bound of first integration
                           xb=1, # upper bound of first integration
-                          ya=phi$tau_param_hard_a, # lower limit of second integration
-                          yb=phi$tau_param_hard_b, # upper limit of second integration
+                          # second integration is over log10(tau), between the trimmed (soft) bounds
+                          ya=log10(phi$tau_param_soft_a), # lower limit of second integration
+                          yb=log10(phi$tau_param_soft_b), # upper limit of second integration
                           m=gentres_chr$m[i],
                           gent_sigma2_h0=gentres_chr$gent_sigma2_h0[i],
                           gent_test_statistic=gentres_chr$gent_test_statistic[i],
                           sumwldscore=lddf_chr$sumwldscore[i],
                           sumwld2score=lddf_chr$sumwld2score[i],
                           nk=gwasn,
-                          a=phi$tau_param_hard_a,
-                          x1=phi$tau_param_x1,
-                          x2=phi$tau_param_x2,
-                          b=phi$tau_param_hard_b,
+                          a=log10(phi$tau_param_soft_a),
+                          x1=log10(phi$tau_param_x1),
+                          x2=log10(phi$tau_param_x2),
+                          b=log10(phi$tau_param_soft_b),
                           delta_alpha=phi$delta_param1,
                           delta_beta=phi$delta_param2,
                           n=100)
@@ -699,7 +734,9 @@ propshared=function(posteriors1,posteriors2,gwasn1,gwasn2,gent.Rho,niter=10,verb
                                   thr_r2=thr_r2,
                                   min_size=min_size,
                                   max_size=min(c(nrow(Rho),max_size)),
-                                  max_K=max_K,
+                                  # cap at number of genes: more blocks than genes is impossible,
+                                  # and snp_ldsplit allocates memory proportional to nrow(Rho)*max_K
+                                  max_K=min(max_K,nrow(Rho)),
                                   max_r2=max_r2)
     blocks=unlist(tail(blockres$all_last,1))
     if(is.null(blocks)) blocks=1:nrow(chrmat)
