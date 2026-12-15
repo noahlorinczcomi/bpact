@@ -2,6 +2,8 @@
 
 All notable changes to this project are recorded here, grouped by date.
 
+> **Release notes for versions after v0.1.0 are in [NEWS.md](NEWS.md)**, which [release-please](https://github.com/googleapis/release-please) writes automatically from commit messages. See the [GitHub releases](https://github.com/noahlorinczcomi/bpact/releases) for v0.0.1 and v0.1.0.
+
 ---
 
 ## 2026-04-25
